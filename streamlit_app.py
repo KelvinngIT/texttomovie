@@ -1,17 +1,26 @@
 import streamlit as st
 import tempfile
 import os
+import time
 import numpy as np
 from PIL import Image, ImageEnhance, ImageFilter, ImageDraw, ImageFont
 from moviepy.editor import ImageClip, AudioFileClip, CompositeVideoClip, TextClip
 from moviepy.video.fx.all import resize
-import cv2
 from gtts import gTTS
 import easyocr
 import requests
 from io import BytesIO
 import json
 from datetime import datetime, timedelta
+import matplotlib.pyplot as plt
+from mpl_toolkits.mplot3d import Axes3D
+from bs4 import BeautifulSoup
+import hashlib
+import random
+import string
+from urllib.parse import urljoin, urlparse
+from deep_translator import GoogleTranslator, MyMemoryTranslator
+import re
 
 # ===== FIX for Pillow 10+ =====
 if not hasattr(Image, 'ANTIALIAS'):
@@ -25,7 +34,383 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
-# ====================== HELPER FUNCTIONS ======================
+# ====================== LANGUAGE OPTIONS ======================
+TRANSLATE_LANGS = {
+    "English": "en",
+    "Chinese (Simplified)": "zh-CN",
+    "German": "de",
+    "Japanese": "ja",
+    "French": "fr",
+    "Korean": "ko"
+}
+
+# ====================== AUTH HELPERS ======================
+USERS_FILE = "users.json"
+
+def is_valid_email(email: str) -> bool:
+    pattern = r'^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$'
+    return bool(re.match(pattern, email))
+
+def generate_verification_code(length: int = 6) -> str:
+    return "".join(random.choices(string.digits, k=length))
+
+def hash_password(password: str) -> str:
+    return hashlib.sha256(password.encode()).hexdigest()
+
+def load_users() -> dict:
+    if os.path.exists(USERS_FILE):
+        try:
+            with open(USERS_FILE, "r") as f:
+                return json.load(f)
+        except Exception:
+            return {}
+    return {}
+
+def save_users(users: dict):
+    with open(USERS_FILE, "w") as f:
+        json.dump(users, f, indent=2)
+
+def register_user(email: str, password: str) -> tuple[bool, str]:
+    users = load_users()
+    email = email.lower().strip()
+    if not email or "@" not in email:
+        return False, "Please enter a valid email address."
+    if email in users:
+        return False, "This email is already registered."
+    if len(password) < 6:
+        return False, "Password must be at least 6 characters."
+    
+    code = generate_verification_code()
+    users[email] = {
+        "password": hash_password(password),
+        "confirmed": False,
+        "confirmation_code": code,
+        "created_at": datetime.now().isoformat()
+    }
+    save_users(users)
+    return True, code
+
+def confirm_email(email: str, code: str) -> tuple[bool, str]:
+    users = load_users()
+    email = email.lower().strip()
+    if email not in users:
+        return False, "Email not found."
+    if users[email]["confirmed"]:
+        return True, "Email already confirmed. You can log in."
+    if users[email]["confirmation_code"] == code.strip():
+        users[email]["confirmed"] = True
+        users[email].pop("confirmation_code", None)
+        save_users(users)
+        return True, "Email confirmed successfully! You can now log in."
+    return False, "Invalid confirmation code."
+
+def login_user(email: str, password: str) -> tuple[bool, str]:
+    users = load_users()
+    email = email.lower().strip()
+    if email not in users:
+        return False, "Email not registered."
+    if not users[email]["confirmed"]:
+        return False, "Please confirm your email first."
+    if users[email]["password"] == hash_password(password):
+        return True, "Login successful!"
+    return False, "Incorrect password."
+
+# ====================== SESSION STATE ======================
+defaults = {
+    "logged_in": False,
+    "user_email": None,
+    "code_sent": False,
+    "verification_code": None,
+    "pending_email": None,
+    "unlocked_bytes": None,
+    "unlocked_name": None,
+    "df": None,
+    "video_path": None,
+    "processed_image": None,
+    "tts_audio_path": None,
+    "extracted_text": "",
+    "scrape_result": None,
+    "pending_confirmation_email": None,
+    "pending_confirmation_code": None,
+    "translated_text": "",
+    "counted_this_session": False
+}
+for key, value in defaults.items():
+    if key not in st.session_state:
+        st.session_state[key] = value
+
+# ====================== SIDEBAR LOGIN + SUPPORT WRITER ======================
+st.sidebar.header("🔐 Quick Login")
+if not st.session_state.logged_in:
+    if not st.session_state.code_sent:
+        with st.sidebar.form("email_form"):
+            email = st.text_input("Email address", placeholder="you@example.com")
+            send_btn = st.form_submit_button("Send Verification Code", use_container_width=True, type="primary")
+            if send_btn:
+                email = email.strip().lower()
+                if not email:
+                    st.sidebar.error("Please enter your email.")
+                elif not is_valid_email(email):
+                    st.sidebar.error("Please enter a valid email address.")
+                else:
+                    code = generate_verification_code()
+                    st.session_state.verification_code = code
+                    st.session_state.pending_email = email
+                    st.session_state.code_sent = True
+                    st.rerun()
+    else:
+        st.sidebar.info(f"Code sent to:\n**{st.session_state.pending_email}**")
+        st.sidebar.warning(f"🧪 Demo Code: **{st.session_state.verification_code}**")
+
+        with st.sidebar.form("verify_form"):
+            user_code = st.text_input("Enter 6-digit verification code", max_chars=6)
+            col1, col2 = st.columns(2)
+            with col1:
+                verify_btn = st.form_submit_button("Verify & Login", use_container_width=True, type="primary")
+            with col2:
+                back_btn = st.form_submit_button("← Back", use_container_width=True)
+
+            if back_btn:
+                st.session_state.code_sent = False
+                st.session_state.verification_code = None
+                st.session_state.pending_email = None
+                st.rerun()
+
+            if verify_btn:
+                if user_code.strip() == st.session_state.verification_code:
+                    st.session_state.logged_in = True
+                    st.session_state.user_email = st.session_state.pending_email
+                    st.session_state.code_sent = False
+                    st.session_state.verification_code = None
+                    st.session_state.pending_email = None
+                    st.rerun()
+                else:
+                    st.sidebar.error("Incorrect verification code.")
+
+    st.sidebar.markdown("---")
+    st.sidebar.subheader("📝 Register / Confirm Email")
+    tab_login, tab_register, tab_confirm = st.tabs(["Login", "Register", "Confirm"])
+    with tab_login:
+        with st.form("login_form_sb"):
+            em = st.text_input("Email", key="sb_login_email")
+            pw = st.text_input("Password", type="password", key="sb_login_pw")
+            sub = st.form_submit_button("Login", use_container_width=True)
+            if sub:
+                ok, msg = login_user(em, pw)
+                if ok:
+                    st.session_state.logged_in = True
+                    st.session_state.user_email = em.lower().strip()
+                    st.success(msg)
+                    st.rerun()
+                else:
+                    st.error(msg)
+    with tab_register:
+        with st.form("reg_form_sb"):
+            em = st.text_input("Email", key="sb_reg_email")
+            pw1 = st.text_input("Password ≥6 chars", type="password", key="sb_reg_pw1")
+            pw2 = st.text_input("Confirm Password", type="password", key="sb_reg_pw2")
+            sub = st.form_submit_button("Register", use_container_width=True)
+            if sub:
+                if pw1 != pw2:
+                    st.error("Passwords do not match.")
+                else:
+                    ok, res = register_user(em, pw1)
+                    if ok:
+                        st.session_state.pending_confirmation_email = em.lower().strip()
+                        st.session_state.pending_confirmation_code = res
+                        st.success(f"Registered! Demo code: {res}")
+                        st.rerun()
+                    else:
+                        st.error(res)
+    with tab_confirm:
+        conf_email = st.text_input("Email", value=st.session_state.pending_confirmation_email or "")
+        conf_code = st.text_input("Confirmation Code")
+        if st.button("Confirm Email", use_container_width=True):
+            ok, msg = confirm_email(conf_email, conf_code)
+            if ok:
+                st.success(msg)
+                st.session_state.pending_confirmation_email = None
+                st.session_state.pending_confirmation_code = None
+            else:
+                st.error(msg)
+else:
+    st.sidebar.success(f"Logged in as:\n**{st.session_state.user_email}**")
+    if st.sidebar.button("Logout", use_container_width=True):
+        for key in defaults:
+            st.session_state[key] = defaults[key]
+        st.rerun()
+
+# SUPPORT WRITER SECTION
+st.sidebar.markdown("---")
+st.sidebar.subheader("💖 Support the Writer")
+st.sidebar.markdown(
+    '''
+    <a href="https://www.buymeacoffee.com/itmasterngw" target="_blank">
+        <img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" 
+             alt="Buy Me A Coffee" style="height: 60px !important; width: 217px !important;">
+    </a>
+    ''',
+    unsafe_allow_html=True
+)
+
+# ====================== WEBSITE SCRAPER ======================
+def scrape_website(url: str) -> dict:
+    result = {
+        "title": "",
+        "text": "",
+        "images": [],
+        "audio": [],
+        "video": [],
+        "error": None
+    }
+    
+    if not url.startswith(("http://", "https://")):
+        url = "https://" + url
+    
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    }
+    
+    try:
+        response = requests.get(url, headers=headers, timeout=20)
+        response.raise_for_status()
+        soup = BeautifulSoup(response.content, "html.parser")
+        
+        if soup.title and soup.title.string:
+            result["title"] = soup.title.string.strip()
+        
+        for tag in soup(["script", "style", "noscript", "header", "footer", "nav"]):
+            tag.decompose()
+        
+        text = soup.get_text(separator="\n", strip=True)
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        result["text"] = "\n".join(lines[:800])
+        
+        for img in soup.find_all("img"):
+            src = img.get("src") or img.get("data-src") or img.get("data-lazy-src")
+            if src:
+                full_url = urljoin(url, src)
+                alt = img.get("alt", "")
+                result["images"].append({"url": full_url, "alt": alt})
+        
+        for audio in soup.find_all("audio"):
+            src = audio.get("src")
+            if src:
+                result["audio"].append(urljoin(url, src))
+            for source in audio.find_all("source"):
+                s = source.get("src")
+                if s:
+                    result["audio"].append(urljoin(url, s))
+        
+        for video in soup.find_all("video"):
+            src = video.get("src")
+            if src:
+                result["video"].append(urljoin(url, src))
+            for source in video.find_all("source"):
+                s = source.get("src")
+                if s:
+                    result["video"].append(urljoin(url, s))
+        
+        for a in soup.find_all("a", href=True):
+            href = a["href"]
+            full = urljoin(url, href)
+            lower = full.lower()
+            if any(ext in lower for ext in [".mp4", ".webm", ".mov", ".m4v", ".mkv"]):
+                result["video"].append(full)
+            elif any(ext in lower for ext in [".mp3", ".wav", ".ogg", ".m4a", ".aac"]):
+                result["audio"].append(full)
+            elif "youtube.com" in lower or "youtu.be" in lower or "vimeo.com" in lower:
+                result["video"].append(full)
+        
+        for iframe in soup.find_all("iframe", src=True):
+            src = iframe["src"]
+            full = urljoin(url, src)
+            if any(x in full.lower() for x in ["youtube", "vimeo", "dailymotion", "player"]):
+                result["video"].append(full)
+        
+        result["images"] = list({img["url"]: img for img in result["images"]}.values())
+        result["audio"] = list(dict.fromkeys(result["audio"]))
+        result["video"] = list(dict.fromkeys(result["video"]))
+        
+    except Exception as e:
+        result["error"] = str(e)
+    
+    return result
+
+# ====================== TRANSLATE FUNCTION ======================
+def translate_text(text: str, target_lang: str, source_lang: str = "auto") -> str:
+    if not text or not text.strip():
+        return ""
+
+    MYMEMORY_CODES = {
+        "en": "en-GB", "zh-CN": "zh-CN", "zh": "zh-CN",
+        "de": "de-DE", "ja": "ja-JP", "fr": "fr-FR",
+        "ko": "ko-KR", "id": "id-ID", "es": "es-ES",
+        "ar": "ar-SA", "hi": "hi-IN", "auto": "auto"
+    }
+
+    mm_target = MYMEMORY_CODES.get(target_lang, target_lang)
+    mm_source = MYMEMORY_CODES.get(source_lang, source_lang) if source_lang != "auto" else "auto"
+
+    def _try_google(chunk: str) -> str:
+        return GoogleTranslator(source=source_lang, target=target_lang).translate(chunk)
+
+    def _try_mymemory(chunk: str) -> str:
+        try:
+            if mm_source == "auto":
+                return MyMemoryTranslator(source="en-GB", target=mm_target).translate(chunk)
+            else:
+                return MyMemoryTranslator(source=mm_source, target=mm_target).translate(chunk)
+        except Exception:
+            return MyMemoryTranslator(source="en-GB", target=mm_target).translate(chunk)
+
+    google_chunks = [text[i:i+4000] for i in range(0, len(text), 4000)]
+    google_results = []
+    google_success = True
+
+    for i, chunk in enumerate(google_chunks):
+        success = False
+        for attempt in range(2):
+            try:
+                google_results.append(_try_google(chunk))
+                success = True
+                break
+            except Exception as e:
+                err = str(e).lower()
+                if "too many requests" in err or "rate" in err or "server error" in err:
+                    time.sleep(2.2 * (attempt + 1))
+                else:
+                    google_success = False
+                    break
+        if not success:
+            google_success = False
+            break
+        if i < len(google_chunks) - 1:
+            time.sleep(1.0)
+
+    if google_success and google_results:
+        return " ".join(google_results)
+
+    mm_chunks = [text[i:i+450] for i in range(0, len(text), 450)]
+    mm_results = []
+
+    for i, chunk in enumerate(mm_chunks):
+        try:
+            mm_results.append(_try_mymemory(chunk))
+        except Exception as e:
+            return (
+                f"Translation error: Both Google and MyMemory failed.\n\n"
+                f"Google was rate-limited.\n"
+                f"MyMemory error: {str(e)}\n\n"
+                "Please wait 1–2 minutes and try again, or use shorter text."
+            )
+        if i < len(mm_chunks) - 1:
+            time.sleep(0.7)
+
+    return " ".join(mm_results)
+
+# ====================== IMAGE & VIDEO HELPERS ======================
 def enhance_image(image: Image.Image, sharpness=1.5, contrast=1.2, brightness=1.1, color=1.1) -> Image.Image:
     img = image.convert("RGB")
     img = ImageEnhance.Sharpness(img).enhance(sharpness)
@@ -121,7 +506,7 @@ def create_video_from_image(
     img_array = np.array(image.convert("RGB"))
     clip = ImageClip(img_array).set_duration(duration)
     w, h = clip.size
-
+    
     def make_frame(t):
         progress = min(t / duration, 1.0)
         if zoom_in:
@@ -137,10 +522,9 @@ def create_video_from_image(
         resized = resize(clip, newsize=(new_w, new_h))
         frame = resized.get_frame(t)
         return frame[y_offset:y_offset + h, x_offset:x_offset + w]
-
+    
     animated = clip.fl(lambda gf, t: make_frame(t))
-
-    # Add Title
+    
     if title and title.strip():
         try:
             txt_clip = TextClip(
@@ -160,8 +544,7 @@ def create_video_from_image(
             animated = CompositeVideoClip([animated, txt_clip])
         except Exception as e:
             st.warning(f"Could not add title: {e}")
-
-    # Add Audio
+    
     if audio_path and os.path.exists(audio_path):
         try:
             audio = AudioFileClip(audio_path)
@@ -173,7 +556,7 @@ def create_video_from_image(
             animated = animated.set_audio(audio)
         except Exception as e:
             st.warning(f"Could not add audio: {e}")
-
+    
     fd, output_path = tempfile.mkstemp(suffix=".mp4")
     os.close(fd)
     animated.write_videofile(
@@ -188,15 +571,9 @@ def create_video_from_image(
     return output_path
 
 def get_users_past_year() -> int:
-    """
-    Tracks and returns the number of app visits in the past 365 days.
-    Counts each browser session only once.
-    """
     COUNTER_FILE = "user_visits.json"
     now = datetime.now()
     one_year_ago = now - timedelta(days=365)
-
-    # Load existing visits
     visits = []
     if os.path.exists(COUNTER_FILE):
         try:
@@ -204,37 +581,227 @@ def get_users_past_year() -> int:
                 visits = json.load(f)
         except Exception:
             visits = []
-
-    # Keep only visits from the last year
-    visits = [
-        v for v in visits
-        if datetime.fromisoformat(v) > one_year_ago
-    ]
-
-    # Count this session only once
-    if "counted_this_session" not in st.session_state:
+    visits = [v for v in visits if datetime.fromisoformat(v) > one_year_ago]
+    if not st.session_state.counted_this_session:
         visits.append(now.isoformat())
         st.session_state.counted_this_session = True
-
-        # Save updated list
         with open(COUNTER_FILE, "w") as f:
             json.dump(visits, f)
-
     return len(visits)
 
-# ====================== SESSION STATE ======================
-if "video_path" not in st.session_state:
-    st.session_state.video_path = None
-if "processed_image" not in st.session_state:
-    st.session_state.processed_image = None
-if "tts_audio_path" not in st.session_state:
-    st.session_state.tts_audio_path = None
-if "extracted_text" not in st.session_state:
-    st.session_state.extracted_text = ""
+# ====================== GRAPH FUNCTIONS ======================
+def create_2d_graph(func_type="sine", x_range=(-10, 10), points=500, custom_formula=None):
+    x = np.linspace(x_range[0], x_range[1], points)
 
-# ====================== UI ======================
+    if custom_formula and custom_formula.strip():
+        safe_dict = {
+            "x": x, "np": np,
+            "sin": np.sin, "cos": np.cos, "tan": np.tan,
+            "arcsin": np.arcsin, "arccos": np.arccos, "arctan": np.arctan,
+            "sinh": np.sinh, "cosh": np.cosh, "tanh": np.tanh,
+            "exp": np.exp, "log": np.log, "log10": np.log10, "log2": np.log2,
+            "sqrt": np.sqrt, "abs": np.abs, "absolute": np.absolute,
+            "pi": np.pi, "e": np.e,
+            "floor": np.floor, "ceil": np.ceil, "round": np.round,
+            "sign": np.sign, "power": np.power, "maximum": np.maximum, "minimum": np.minimum,
+        }
+        try:
+            y = eval(custom_formula, {"__builtins__": {}}, safe_dict)
+            y = np.asarray(y, dtype=float)
+            if y.shape != x.shape:
+                raise ValueError("Formula must return an array of the same length as x")
+            formula = f"y = {custom_formula}"
+            title = f"2D Graph: {formula}"
+        except Exception as e:
+            raise ValueError(f"Could not evaluate formula: {e}")
+    else:
+        if func_type == "sine":
+            y = np.sin(x)
+            formula = "y = sin(x)"
+            type_name = "Sine Wave"
+        elif func_type == "cosine":
+            y = np.cos(x)
+            formula = "y = cos(x)"
+            type_name = "Cosine Wave"
+        elif func_type == "quadratic":
+            y = x**2
+            formula = "y = x²"
+            type_name = "Parabola"
+        elif func_type == "exponential":
+            y = np.exp(x / 5)
+            formula = "y = e^(x/5)"
+            type_name = "Exponential"
+        elif func_type == "absolute":
+            y = np.abs(x)
+            formula = "y = |x|"
+            type_name = "Absolute Value"
+        elif func_type == "sqrt":
+            y = np.sqrt(np.maximum(x, 0))
+            formula = "y = √x"
+            type_name = "Square Root"
+        elif func_type == "tangent":
+            y = np.tan(x)
+            y = np.clip(y, -10, 10)
+            formula = "y = tan(x)"
+            type_name = "Tangent"
+        elif func_type == "log":
+            y = np.log(np.maximum(x, 1e-6))
+            formula = "y = log(x)"
+            type_name = "Logarithm"
+        elif func_type == "reciprocal":
+            y = 1 / np.where(np.abs(x) < 1e-6, 1e-6, x)
+            y = np.clip(y, -20, 20)
+            formula = "y = 1/x"
+            type_name = "Reciprocal"
+        elif func_type == "cubic":
+            y = x**3
+            formula = "y = x³"
+            type_name = "Cubic"
+        elif func_type == "gaussian":
+            y = np.exp(-x**2)
+            formula = "y = e^(-x²)"
+            type_name = "Gaussian (Bell Curve)"
+        else:
+            y = np.sin(x)
+            formula = "y = sin(x)"
+            type_name = "Sine Wave"
+
+        title = f"2D Graph ({type_name}): {formula}"
+
+    fig, ax = plt.subplots(figsize=(8, 5))
+    ax.plot(x, y, color="#1f77b4", linewidth=2.5)
+    ax.set_title(title, fontsize=14, fontweight="bold")
+    ax.set_xlabel("X-axis")
+    ax.set_ylabel("Y-axis")
+    ax.grid(True, alpha=0.3)
+    ax.axhline(0, color="black", linewidth=0.8)
+    ax.axvline(0, color="black", linewidth=0.8)
+
+    ax.text(0.02, 0.95, formula, transform=ax.transAxes,
+            fontsize=12, fontweight="bold", verticalalignment='top',
+            bbox=dict(boxstyle="round,pad=0.4", facecolor="lightyellow", edgecolor="gray", alpha=0.9))
+
+    fig.tight_layout()
+    return fig
+
+# NEW: missing quadratic graph
+def create_quadratic_graph(a=1, b=0, c=0, x_range=(-10,10), points=500):
+    x = np.linspace(x_range[0], x_range[1], points)
+    y = a * x**2 + b * x + c
+    formula = f"y = {a:g}x² + {b:g}x + {c:g}"
+    fig, ax = plt.subplots(figsize=(8,5))
+    ax.plot(x,y, color="#1f77b4", lw=2.5)
+    ax.set_title(f"Quadratic Graph: {formula}", fontsize=14, weight="bold")
+    ax.set_xlabel("X")
+    ax.set_ylabel("Y")
+    ax.grid(alpha=0.3)
+    ax.axhline(0, c="k", lw=0.8)
+    ax.axvline(0, c="k", lw=0.8)
+    ax.text(0.02,0.95, formula, transform=ax.transAxes, fontsize=12, weight="bold",
+            bbox=dict(boxstyle="round,pad=0.4", facecolor="lightyellow", edgecolor="gray", alpha=0.9))
+    fig.tight_layout()
+    return fig
+
+# NEW: missing cubic graph
+def create_cubic_graph(a=1, b=0, c=0, d=0, x_range=(-10,10), points=500):
+    x = np.linspace(x_range[0], x_range[1], points)
+    y = a * x**3 + b * x**2 + c * x + d
+    formula = f"y = {a:g}x³ + {b:g}x² + {c:g}x + {d:g}"
+    fig, ax = plt.subplots(figsize=(8,5))
+    ax.plot(x,y, color="#1f77b4", lw=2.5)
+    ax.set_title(f"Cubic Graph: {formula}", fontsize=14, weight="bold")
+    ax.set_xlabel("X")
+    ax.set_ylabel("Y")
+    ax.grid(alpha=0.3)
+    ax.axhline(0, c="k", lw=0.8)
+    ax.axvline(0, c="k", lw=0.8)
+    ax.text(0.02,0.95, formula, transform=ax.transAxes, fontsize=12, weight="bold",
+            bbox=dict(boxstyle="round,pad=0.4", facecolor="lightyellow", edgecolor="gray", alpha=0.9))
+    fig.tight_layout()
+    return fig
+
+def create_3d_graph(func_type="surface", resolution=50):
+    x = np.linspace(-5, 5, resolution)
+    y = np.linspace(-5, 5, resolution)
+    X, Y = np.meshgrid(x, y)
+
+    if func_type == "surface":
+        Z = np.sin(np.sqrt(X**2 + Y**2))
+        formula = "z = sin(√(x² + y²))"
+    elif func_type == "wave":
+        Z = np.sin(X) * np.cos(Y)
+        formula = "z = sin(x) · cos(y)"
+    elif func_type == "saddle":
+        Z = X**2 - Y**2
+        formula = "z = x² - y²"
+    elif func_type == "ripple":
+        Z = np.sin(X**2 + Y**2)
+        formula = "z = sin(x² + y²)"
+    else:
+        Z = np.sin(np.sqrt(X**2 + Y**2))
+        formula = "z = sin(√(x² + y²))"
+
+    title = f"3D Graph: {formula}"
+
+    fig = plt.figure(figsize=(9, 7))
+    ax = fig.add_subplot(111, projection="3d")
+    surf = ax.plot_surface(X, Y, Z, cmap="viridis", edgecolor="none", alpha=0.9)
+    ax.set_title(title, fontsize=14, fontweight="bold", pad=15)
+    ax.set_xlabel("X-axis")
+    ax.set_ylabel("Y-axis")
+    ax.set_zlabel("Z-axis")
+    fig.colorbar(surf, ax=ax, shrink=0.5, aspect=10)
+
+    ax.text2D(0.02, 0.95, formula, transform=ax.transAxes,
+              fontsize=12, fontweight="bold", verticalalignment='top',
+              bbox=dict(boxstyle="round,pad=0.4", facecolor="lightyellow", edgecolor="gray", alpha=0.9))
+
+    fig.tight_layout()
+    return fig
+
+def create_quadratic_form_3d(a=1.0, b=1.0, c=-1.0, resolution=60):
+    if abs(c) < 1e-8:
+        c = -1.0
+
+    x = np.linspace(-5, 5, resolution)
+    y = np.linspace(-5, 5, resolution)
+    X, Y = np.meshgrid(x, y)
+
+    inside = (a / c) * X**2 + (b / c) * Y**2
+    Z_pos = np.sqrt(np.abs(inside))
+    Z_neg = -Z_pos
+
+    formula = f"ax² + by² + cz² = 0   (a={a:g}, b={b:g}, c={c:g})"
+    title = f"3D Quadratic Form: {formula}"
+
+    fig = plt.figure(figsize=(10, 8))
+    ax = fig.add_subplot(111, projection="3d")
+
+    surf1 = ax.plot_surface(X, Y, Z_pos, cmap="coolwarm", edgecolor="none", alpha=0.85)
+    surf2 = ax.plot_surface(X, Y, Z_neg, cmap="coolwarm", edgecolor="none", alpha=0.85)
+
+    ax.set_title(title, fontsize=13, fontweight="bold", pad=12)
+    ax.set_xlabel("X-axis")
+    ax.set_ylabel("Y-axis")
+    ax.set_zlabel("Z-axis")
+    fig.colorbar(surf1, ax=ax, shrink=0.5, aspect=10)
+
+    ax.text2D(0.02, 0.95, formula, transform=ax.transAxes,
+              fontsize=11, fontweight="bold", verticalalignment='top',
+              bbox=dict(boxstyle="round,pad=0.4", facecolor="lightyellow",
+                        edgecolor="gray", alpha=0.9))
+
+    fig.tight_layout()
+    return fig
+
+# ====================== MAIN APP ======================
+if not st.session_state.logged_in:
+    st.info("Please use the sidebar to login first.")
+    st.stop()
+
+# ----- Logged-in MAIN UI -----
 st.title("🖼️ → 🎬 Image to Video Generator Pro")
-st.markdown("**Enhance • Watermark • Text-to-Image • OCR • TTS • Cinematic Video**")
+st.markdown("**Enhance • Watermark • Text-to-Image • OCR • TTS • Translate • Cinematic Video • Graphs • Web Scraper**")
 st.markdown("---")
 
 # ---------- USER COUNTER (Sidebar) ----------
@@ -244,8 +811,158 @@ with st.sidebar:
     st.metric("Users (Past Year)", user_count)
     st.caption("Counts unique sessions in the last 365 days")
 
-# ---------- UPLOAD IMAGE ----------
+# ====================== WEBSITE SCRAPER ======================
+st.markdown("---")
+st.subheader("🌐 Scrape Website (Text • Images • Audio • Video)")
+
+scrape_url = st.text_input(
+    "Enter website URL",
+    placeholder="https://example.com or example.com",
+    key="scrape_url"
+)
+
+if st.button("🔍 Scrape Website", use_container_width=True):
+    if not scrape_url.strip():
+        st.warning("Please enter a URL.")
+    else:
+        with st.spinner("Scraping website... Please wait"):
+            result = scrape_website(scrape_url.strip())
+            st.session_state.scrape_result = result
+
+if st.session_state.scrape_result:
+    res = st.session_state.scrape_result
+    if res["error"]:
+        st.error(f"Scrape failed: {res['error']}")
+    else:
+        st.success(f"✅ Scraped: **{res['title'] or 'Untitled'}**")
+        
+        tab_text, tab_img, tab_audio, tab_video = st.tabs(
+            ["📝 Text", "🖼️ Images", "🎵 Audio", "🎬 Video"]
+        )
+        
+        with tab_text:
+            if res["text"]:
+                st.text_area("Extracted Text", res["text"], height=300)
+                st.download_button(
+                    "⬇️ Download Text",
+                    data=res["text"],
+                    file_name="scraped_text.txt",
+                    mime="text/plain"
+                )
+            else:
+                st.info("No text found.")
+        
+        with tab_img:
+            if res["images"]:
+                st.write(f"Found **{len(res['images'])}** images")
+                for i, img_info in enumerate(res["images"][:30]):
+                    cols = st.columns([3, 1])
+                    with cols[0]:
+                        st.markdown(f"**{i+1}.** [{img_info['url']}]({img_info['url']})")
+                        if img_info.get("alt"):
+                            st.caption(img_info["alt"])
+                    with cols[1]:
+                        try:
+                            st.image(img_info["url"], width=120)
+                        except:
+                            st.caption("(preview failed)")
+                if len(res["images"]) > 30:
+                    st.info(f"... and {len(res['images']) - 30} more images")
+            else:
+                st.info("No images found.")
+        
+        with tab_audio:
+            if res["audio"]:
+                st.write(f"Found **{len(res['audio'])}** audio sources")
+                for i, aurl in enumerate(res["audio"]):
+                    st.markdown(f"**{i+1}.** [{aurl}]({aurl})")
+                    try:
+                        st.audio(aurl)
+                    except:
+                        pass
+            else:
+                st.info("No audio found.")
+        
+        with tab_video:
+            if res["video"]:
+                st.write(f"Found **{len(res['video'])}** video sources")
+                for i, vurl in enumerate(res["video"]):
+                    st.markdown(f"**{i+1}.** [{vurl}]({vurl})")
+                    if any(ext in vurl.lower() for ext in [".mp4", ".webm", ".mov"]):
+                        try:
+                            st.video(vurl)
+                        except:
+                            pass
+            else:
+                st.info("No video found.")
+
+# ====================== TRANSLATE TEXT ======================
+st.markdown("---")
+st.subheader("🌍 Translate Text")
+
+default_text = ""
+if st.session_state.get("extracted_text"):
+    default_text = st.session_state.extracted_text
+elif st.session_state.get("scrape_result") and st.session_state.scrape_result.get("text"):
+    default_text = st.session_state.scrape_result["text"][:3000]
+
+text_to_translate = st.text_area(
+    "Enter text to translate",
+    value=default_text,
+    height=160,
+    placeholder="Paste or type any text here..."
+)
+
+col_src, col_tgt = st.columns(2)
+with col_src:
+    source_lang_name = st.selectbox(
+        "From language",
+        ["Auto Detect"] + list(TRANSLATE_LANGS.keys()),
+        index=0
+    )
+with col_tgt:
+    target_lang_name = st.selectbox(
+        "To language",
+        list(TRANSLATE_LANGS.keys()),
+        index=0
+    )
+
+if st.button("🔄 Translate", type="primary", use_container_width=True):
+    if not text_to_translate.strip():
+        st.warning("Please enter some text to translate.")
+    else:
+        src_code = "auto" if source_lang_name == "Auto Detect" else TRANSLATE_LANGS[source_lang_name]
+        tgt_code = TRANSLATE_LANGS[target_lang_name]
+
+        with st.spinner(f"Translating to {target_lang_name}... (trying Google → fallback to MyMemory)"):
+            result = translate_text(
+                text_to_translate,
+                target_lang=tgt_code,
+                source_lang=src_code
+            )
+
+            if result.startswith("Translation error:"):
+                st.error(result)
+                st.info("💡 Tip: Wait 1–2 minutes if both services are busy, or try with shorter text.")
+            else:
+                st.session_state.translated_text = result
+                st.success("✅ Translation completed!")
+
+if st.session_state.translated_text:
+    st.text_area("Translated Text", st.session_state.translated_text, height=180)
+    
+    st.download_button(
+        label="⬇️ Download Translation",
+        data=st.session_state.translated_text,
+        file_name=f"translation_{target_lang_name.lower().replace(' ', '_')}.txt",
+        mime="text/plain",
+        use_container_width=True
+    )
+
+# ====================== UPLOAD IMAGE ======================
+st.markdown("---")
 uploaded_file = st.file_uploader("Upload an image", type=["jpg", "jpeg", "png", "webp"])
+
 if uploaded_file:
     original_image = Image.open(uploaded_file).convert("RGB")
     st.image(original_image, caption="Original Image", use_container_width=True)
@@ -255,11 +972,13 @@ else:
 # ====================== TEXT TO IMAGE ======================
 st.markdown("---")
 st.subheader("🎨 Text to Image (AI Generate)")
+
 prompt = st.text_area(
     "Describe the image you want to create",
     placeholder="A beautiful sunset over the ocean, cinematic lighting, highly detailed, 8k",
     height=100
 )
+
 col_a, col_b = st.columns(2)
 with col_a:
     img_width = st.selectbox("Width", [512, 768, 1024], index=1)
@@ -283,26 +1002,31 @@ if st.button("✨ Generate Image from Text", type="primary", use_container_width
 if original_image or st.session_state.processed_image:
     st.markdown("---")
     st.subheader("🛠️ Image Tools")
+    
     current_img = st.session_state.processed_image or original_image
-
-    # Enhance
+    
     with st.expander("✨ Enhance Image Quality", expanded=False):
         c1, c2, c3, c4 = st.columns(4)
-        with c1: sharpness = st.slider("Sharpness", 0.5, 3.0, 1.5, 0.1)
-        with c2: contrast = st.slider("Contrast", 0.5, 2.0, 1.2, 0.1)
-        with c3: brightness = st.slider("Brightness", 0.5, 2.0, 1.1, 0.1)
-        with c4: color = st.slider("Color", 0.5, 2.0, 1.1, 0.1)
+        with c1:
+            sharpness = st.slider("Sharpness", 0.5, 3.0, 1.5, 0.1)
+        with c2:
+            contrast = st.slider("Contrast", 0.5, 2.0, 1.2, 0.1)
+        with c3:
+            brightness = st.slider("Brightness", 0.5, 2.0, 1.1, 0.1)
+        with c4:
+            color = st.slider("Color", 0.5, 2.0, 1.1, 0.1)
+        
         if st.button("Apply Enhancement"):
             enhanced = enhance_image(current_img, sharpness, contrast, brightness, color)
             st.session_state.processed_image = enhanced
             st.success("Enhanced!")
             st.image(enhanced, use_container_width=True)
-
-    # Watermark
+    
     with st.expander("💧 Add Watermark"):
         wm_type = st.radio("Type", ["Text", "Logo"], horizontal=True)
         position = st.selectbox("Position", ["bottom-right", "bottom-left", "top-right", "top-left", "center"])
         opacity = st.slider("Opacity", 0.1, 1.0, 0.45, 0.05)
+        
         if wm_type == "Text":
             wm_text = st.text_input("Watermark Text", "© My Brand")
             if st.button("Add Text Watermark"):
@@ -317,7 +1041,7 @@ if original_image or st.session_state.processed_image:
                 result = add_watermark(current_img, watermark_img=wm_img, position=position, opacity=opacity, scale=scale)
                 st.session_state.processed_image = result
                 st.image(result, use_container_width=True)
-
+    
     if st.session_state.processed_image:
         st.markdown("**Current Working Image:**")
         st.image(st.session_state.processed_image, use_container_width=True)
@@ -328,6 +1052,7 @@ if original_image or st.session_state.processed_image:
 # ====================== IMAGE TO TEXT (OCR) ======================
 st.markdown("---")
 st.subheader("📝 Image to Text (OCR)")
+
 if st.button("🔍 Extract Text from Image", use_container_width=True):
     img_for_ocr = st.session_state.processed_image or original_image
     if img_for_ocr is None:
@@ -351,6 +1076,7 @@ if st.session_state.extracted_text:
 # ====================== VIDEO SETTINGS ======================
 st.markdown("---")
 st.subheader("🎬 Video Settings")
+
 col1, col2 = st.columns(2)
 with col1:
     duration = st.slider("Duration (seconds)", 3.0, 15.0, 6.0, 0.5)
@@ -365,7 +1091,6 @@ with col2:
         "Pan Down"
     ])
 
-# Title
 st.markdown("##### 📝 Title / Text Overlay")
 title_text = st.text_input(
     "Video Title",
@@ -374,123 +1099,5 @@ title_text = st.text_input(
 )
 title_position = st.selectbox("Title Position", ["top", "center", "bottom"], index=0)
 
-# Audio Source
 st.markdown("##### 🎵 Background Music / Narration")
-audio_source = st.radio(
-    "Audio Source",
-    ["Upload Music", "Text-to-Speech (Narration)", "No Audio"],
-    horizontal=True
-)
-
-audio_path = None
-if audio_source == "Upload Music":
-    audio_file = st.file_uploader("Upload MP3 / WAV music", type=["mp3", "wav", "m4a"])
-    if audio_file:
-        tfile = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
-        tfile.write(audio_file.read())
-        audio_path = tfile.name
-        tfile.close()
-elif audio_source == "Text-to-Speech (Narration)":
-    tts_text = st.text_area(
-        "Text to convert to speech",
-        value=st.session_state.get("extracted_text", ""),
-        placeholder="Once upon a time, in a beautiful place...",
-        height=120
-    )
-    col_x, col_y = st.columns(2)
-    with col_x:
-        tts_lang = st.selectbox(
-            "Language",
-            options=[
-                ("English", "en"),
-                ("Indonesian", "id"),
-                ("Spanish", "es"),
-                ("French", "fr"),
-                ("German", "de"),
-                ("Japanese", "ja"),
-                ("Korean", "ko"),
-                ("Chinese", "zh-CN"),
-                ("Arabic", "ar"),
-                ("Hindi", "hi"),
-            ],
-            format_func=lambda x: x[0]
-        )
-        tts_lang_code = tts_lang[1]
-    with col_y:
-        tts_slow = st.checkbox("Slow speech", value=False)
-
-    if st.button("🔊 Generate Speech"):
-        if tts_text.strip():
-            with st.spinner("Generating speech..."):
-                if st.session_state.tts_audio_path and os.path.exists(st.session_state.tts_audio_path):
-                    try:
-                        os.unlink(st.session_state.tts_audio_path)
-                    except:
-                        pass
-                path = text_to_audio(tts_text, lang=tts_lang_code, slow=tts_slow)
-                st.session_state.tts_audio_path = path
-                st.success("✅ Speech generated!")
-                st.audio(path)
-        else:
-            st.warning("Please enter some text first.")
-
-    if st.session_state.tts_audio_path and os.path.exists(st.session_state.tts_audio_path):
-        audio_path = st.session_state.tts_audio_path
-        st.caption("Using generated speech as video audio")
-
-# Generate Video Button
-if st.button("🎬 Generate Video", type="primary", use_container_width=True):
-    final_image = st.session_state.processed_image or original_image
-    if final_image is None:
-        st.error("Please upload an image or generate one from text first.")
-    else:
-        zoom_in = True
-        pan_x, pan_y = 0.0, 0.0
-        if motion == "Zoom Out":
-            zoom_in = False
-        elif motion == "Pan Left to Right":
-            pan_x = 0.6
-        elif motion == "Pan Right to Left":
-            pan_x = -0.6
-        elif motion == "Pan Up":
-            pan_y = -0.5
-        elif motion == "Pan Down":
-            pan_y = 0.5
-
-        with st.spinner("Generating video... Please wait"):
-            try:
-                if st.session_state.video_path and os.path.exists(st.session_state.video_path):
-                    try:
-                        os.unlink(st.session_state.video_path)
-                    except:
-                        pass
-                video_path = create_video_from_image(
-                    final_image,
-                    duration=duration,
-                    zoom_factor=zoom,
-                    pan_x=pan_x,
-                    pan_y=pan_y,
-                    zoom_in=zoom_in,
-                    title=title_text,
-                    title_position=title_position,
-                    audio_path=audio_path
-                )
-                st.session_state.video_path = video_path
-                st.success("✅ Video generated successfully!")
-            except Exception as e:
-                st.error(f"Error: {e}")
-
-# ---------- RESULT ----------
-if st.session_state.video_path and os.path.exists(st.session_state.video_path):
-    st.markdown("---")
-    st.subheader("📥 Your Video is Ready")
-    st.video(st.session_state.video_path)
-    with open(st.session_state.video_path, "rb") as f:
-        video_bytes = f.read()
-    st.download_button(
-        label="⬇️ Download Video (MP4)",
-        data=video_bytes,
-        file_name="my_video.mp4",
-        mime="video/mp4",
-        use_container_width=True
-    )
+audio
